@@ -228,11 +228,15 @@ def load_echo(path, static_path=None):
             continue
         with open(name, encoding="utf-8") as handle:
             lines = handle.read().splitlines()
-        message = []
+        message, before = [], len(transforms)
         # Only messages closed by '---' are read: a cut-off last one is dropped.
         for line in lines:
             if line != "---":
-                message.append(line)
+                # Skips notices such as "A message was lost!!!" before it.
+                if message or line.startswith("transforms:"):
+                    message.append(line)
+                continue
+            if not message:
                 continue
             try:
                 data = yaml.load("\n".join(message), Loader=loader)
@@ -249,6 +253,8 @@ def load_echo(path, static_path=None):
                 raise ValueError(
                     f"{name}: not echoed TF messages: {error!r}") from error
             message = []
+        if len(transforms) == before:
+            raise ValueError(f"{name}: no echoed TF messages in this file")
     end_time = max((t.stamp for t in transforms if not t.static), default=0.0)
     return transforms, end_time
 

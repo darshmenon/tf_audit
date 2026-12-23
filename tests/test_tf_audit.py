@@ -115,7 +115,8 @@ class CommandTest(unittest.TestCase):
             moving = os.path.join(folder, "tf.txt")
             fixed = os.path.join(folder, "static.txt")
             with open(moving, "w") as handle:
-                handle.write(message("odom", "base_link", 10)
+                lost = "A message was lost!!!\n\ttotal count: 1---\n"
+                handle.write(lost + message("odom", "base_link", 10) + lost
                              + message("base_link", "imu", 10)
                              + message("odom", "base_link", 15)
                              + "transforms:\n- header:\n")   # cut off
@@ -126,6 +127,9 @@ class CommandTest(unittest.TestCase):
             code, out, _ = run("--echo", moving, "--echo-static", fixed)
             self.assertEqual(code, 1)
             self.assertIn("'base_link' -> 'imu' is 5.00 s old", out)
+            open(fixed, "w").close()
+            self.assertEqual(
+                run("--echo", moving, "--echo-static", fixed)[0], 2)
             with open(moving, "w") as handle:
                 handle.write("data: 1\n---\n")
             self.assertEqual(run("--echo", moving)[0], 2)

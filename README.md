@@ -54,7 +54,7 @@ If you only have echoed messages, audit those. This needs PyYAML:
 
 ```bash
 PYTHONUNBUFFERED=1 timeout -s INT 5 ros2 topic echo --full-length /tf > tf.txt
-PYTHONUNBUFFERED=1 timeout -s INT 5 ros2 topic echo --full-length --qos-durability transient_local /tf_static > tf_static.txt
+PYTHONUNBUFFERED=1 timeout -s INT 5 ros2 topic echo --full-length --qos-durability transient_local --qos-reliability reliable /tf_static > tf_static.txt
 python3 tf_audit.py --echo tf.txt --echo-static tf_static.txt
 ```
 
