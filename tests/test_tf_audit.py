@@ -60,6 +60,12 @@ class ChecksTest(unittest.TestCase):
         tree = [edge("a", "b", 10, 10), edge("a", "b", 40, 40)]
         self.assertEqual(tf_audit.find_time_jumps(tree, 1.0), [])
 
+    def test_future_stamp(self):
+        tree = [edge("a", "b", stamp=13.0), edge("a", "c", stamp=11.0),
+                edge("a", "d", stamp=99.0, static=True)]
+        found = tf_audit.find_future(tree, 1.0)
+        self.assertEqual([f.frame for f in found], ["b"])
+
     def test_missing_base(self):
         found = tf_audit.find_base_problems([edge("a", "b")], "base_link")
         self.assertIn("missing", found[0].message)

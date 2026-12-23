@@ -109,6 +109,21 @@ def find_time_jumps(transforms, max_jump):
     return findings
 
 
+def find_future(transforms, max_future):
+    """Stamps ahead of the clock on arrival, usually from unsynced machines."""
+    worst = {}
+    for t in transforms:
+        if not t.static and t.stamp - t.received > max_future:
+            edge = (t.parent, t.child)
+            worst[edge] = max(worst.get(edge, 0.0), t.stamp - t.received)
+    return [
+        Finding("future_stamp", child,
+                f"'{parent}' -> '{child}' is stamped up to {ahead:.3f} s ahead "
+                f"of the clock (limit {max_future:g} s)")
+        for (parent, child), ahead in sorted(worst.items())
+    ]
+
+
 def connected_groups(transforms):
     """Sets of frames that are linked to each other, ignoring direction."""
     links = {}
@@ -153,11 +168,12 @@ def find_base_problems(transforms, base, root=None):
 
 
 def audit(transforms, end_time, base="base_link", root=None,
-          max_age=1.0, max_jump=1.0):
+          max_age=1.0, max_jump=1.0, max_future=1.0):
     return (find_duplicate_parents(transforms)
             + find_loops(transforms)
             + find_stale(transforms, end_time, max_age)
             + find_time_jumps(transforms, max_jump)
+            + find_future(transforms, max_future)
             + find_base_problems(transforms, base, root))
 
 
@@ -255,6 +271,8 @@ def main(argv=None):
                         help="stale limit in seconds (default 1)")
     parser.add_argument("--max-jump", type=positive, default=1.0,
                         help="forward time jump limit in seconds (default 1)")
+    parser.add_argument("--max-future", type=positive, default=1.0,
+                        help="limit for stamps ahead of the clock (default 1)")
     parser.add_argument("--duration", type=positive, default=5.0,
                         help="live listening time in seconds (default 5)")
     parser.add_argument("--save", help="live: also write what was heard")
@@ -287,7 +305,7 @@ def main(argv=None):
         return 2
 
     findings = audit(transforms, end_time, args.base, args.root,
-                     args.max_age, args.max_jump)
+                     args.max_age, args.max_jump, args.max_future)
     frames = {f for t in transforms for f in (t.parent, t.child)}
     if args.json:
         print(json.dumps({"frames": len(frames),

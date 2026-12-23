@@ -8,9 +8,12 @@ Finds problems in a ROS 2 TF tree, from a running system or from a saved dump.
 | `duplicate_parent` | a frame is given more than one parent |
 | `loop` | frames are ancestors of each other |
 | `time_jump` | a stamp goes backwards, or advances more than `--max-jump` seconds beyond the time that passed between messages |
+| `future_stamp` | a stamp is more than `--max-future` seconds (default 1 s) ahead of the clock when it arrives, which usually means unsynchronised machines |
 | `base_frame` | `--base` (default `base_link`) is missing, some frames are not connected to it, or the root above it is not `--root` |
 
-`/tf_static` edges are never reported as stale or as time jumps.
+`/tf_static` edges are never reported as stale, as time jumps or as future stamps.
+
+Some nodes post-date transforms on purpose (Nav2's AMCL does, by `transform_tolerance`). Raise `--max-future` if yours is set above 1 s.
 
 ## Use
 
