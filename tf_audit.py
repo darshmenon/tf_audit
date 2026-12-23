@@ -2,6 +2,7 @@
 """Audit a ROS 2 TF tree from live topics or a saved dump."""
 
 import argparse
+import fnmatch
 import json
 import math
 import sys
@@ -32,6 +33,16 @@ def find_duplicate_parents(transforms):
         Finding("duplicate_parent", child,
                 f"'{child}' has {len(found)} parents: {', '.join(sorted(found))}")
         for child, found in sorted(parents.items()) if len(found) > 1
+    ]
+
+
+def find_static_conflicts(transforms):
+    static = {t.child for t in transforms if t.static}
+    dynamic = {t.child for t in transforms if not t.static}
+    return [
+        Finding("static_conflict", child,
+                f"'{child}' is published on both /tf and /tf_static")
+        for child in sorted(static & dynamic)
     ]
 
 
@@ -145,17 +156,18 @@ def connected_groups(transforms):
     return groups
 
 
-def find_base_problems(transforms, base, root=None):
+def find_base_problems(transforms, base, root=None, ignored=lambda f: False):
     groups = connected_groups(transforms)
     home = next((g for g in groups if base in g), None)
     if home is None:
         return [Finding("base_frame", base, f"base frame '{base}' is missing")]
     findings = []
     for group in groups:
-        if group is not home:
+        lost = sorted(f for f in group if not ignored(f))
+        if group is not home and lost:
             findings.append(Finding(
-                "base_frame", min(group),
-                f"not connected to '{base}': {', '.join(sorted(group))}"))
+                "base_frame", lost[0],
+                f"not connected to '{base}': {', '.join(lost)}"))
     if root is not None:
         has_parent = {t.child for t in transforms}
         roots = sorted(home - has_parent)
@@ -168,13 +180,19 @@ def find_base_problems(transforms, base, root=None):
 
 
 def audit(transforms, end_time, base="base_link", root=None,
-          max_age=1.0, max_jump=1.0, max_future=1.0):
+          max_age=1.0, max_jump=1.0, max_future=1.0, ignore=()):
+    """`ignore` holds frame name patterns, such as 'wheel_*'."""
+    def ignored(frame):
+        return any(fnmatch.fnmatchcase(frame, p) for p in ignore)
+
+    timed = [t for t in transforms if not ignored(t.child)]
     return (find_duplicate_parents(transforms)
+            + find_static_conflicts(transforms)
             + find_loops(transforms)
-            + find_stale(transforms, end_time, max_age)
-            + find_time_jumps(transforms, max_jump)
-            + find_future(transforms, max_future)
-            + find_base_problems(transforms, base, root))
+            + find_stale(timed, end_time, max_age)
+            + find_time_jumps(timed, max_jump)
+            + find_future(timed, max_future)
+            + find_base_problems(transforms, base, root, ignored))
 
 
 def load_dump(path):
@@ -194,6 +212,45 @@ def load_dump(path):
         return transforms, float(end_time)
     except (KeyError, TypeError, AttributeError) as error:
         raise ValueError(f"not a tf_audit dump: {error!r}") from error
+
+
+def load_echo(path, static_path=None):
+    """Return (transforms, end_time) from saved `ros2 topic echo` output.
+
+    Echo output has no arrival times, so each stamp stands in for one.
+    """
+    import yaml
+
+    loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+    transforms = []
+    for name, static in ((path, False), (static_path, True)):
+        if name is None:
+            continue
+        with open(name, encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+        message = []
+        # Only messages closed by '---' are read: a cut-off last one is dropped.
+        for line in lines:
+            if line != "---":
+                message.append(line)
+                continue
+            try:
+                data = yaml.load("\n".join(message), Loader=loader)
+                for item in data["transforms"]:
+                    header = item["header"]
+                    stamp = (header["stamp"]["sec"]
+                             + header["stamp"]["nanosec"] * 1e-9)
+                    transforms.append(Transform(
+                        str(header["frame_id"]).lstrip("/"),
+                        str(item["child_frame_id"]).lstrip("/"),
+                        stamp, stamp, static))
+            except (yaml.YAMLError, KeyError, TypeError,
+                    AttributeError) as error:
+                raise ValueError(
+                    f"{name}: not echoed TF messages: {error!r}") from error
+            message = []
+    end_time = max((t.stamp for t in transforms if not t.static), default=0.0)
+    return transforms, end_time
 
 
 def save_dump(path, transforms, end_time):
@@ -264,6 +321,13 @@ def main(argv=None):
     source.add_argument("--dump", help="audit a saved dump")
     source.add_argument("--live", action="store_true",
                         help="listen to /tf and /tf_static")
+    source.add_argument("--echo",
+                        help="audit saved `ros2 topic echo /tf` output")
+    parser.add_argument("--echo-static",
+                        help="with --echo: saved /tf_static echo output")
+    parser.add_argument("--ignore", action="append", default=[],
+                        metavar="PATTERN",
+                        help="frames allowed to be stale or separate")
     parser.add_argument("--base", default="base_link",
                         help="frame that must exist and connect to all others")
     parser.add_argument("--root", help="frame expected at the top of the tree")
@@ -283,6 +347,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.save and not args.live:
         parser.error("--save needs --live")
+    if args.echo_static and not args.echo:
+        parser.error("--echo-static needs --echo")
 
     try:
         if args.live:
@@ -291,11 +357,13 @@ def main(argv=None):
                 args.tf_topic, args.static_topic)
             if args.save:
                 save_dump(args.save, transforms, end_time)
+        elif args.echo:
+            transforms, end_time = load_echo(args.echo, args.echo_static)
         else:
             transforms, end_time = load_dump(args.dump)
     except ImportError as error:
-        print(f"error: --live needs a sourced ROS 2 setup ({error})",
-              file=sys.stderr)
+        need = "a sourced ROS 2 setup" if args.live else "PyYAML"
+        print(f"error: this input needs {need} ({error})", file=sys.stderr)
         return 2
     except (OSError, ValueError) as error:
         print(f"error: {error}", file=sys.stderr)
@@ -305,7 +373,7 @@ def main(argv=None):
         return 2
 
     findings = audit(transforms, end_time, args.base, args.root,
-                     args.max_age, args.max_jump, args.max_future)
+                     args.max_age, args.max_jump, args.max_future, args.ignore)
     frames = {f for t in transforms for f in (t.parent, t.child)}
     if args.json:
         print(json.dumps({"frames": len(frames),

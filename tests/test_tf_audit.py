@@ -66,6 +66,18 @@ class ChecksTest(unittest.TestCase):
         found = tf_audit.find_future(tree, 1.0)
         self.assertEqual([f.frame for f in found], ["b"])
 
+    def test_static_conflict(self):
+        tree = [edge("a", "b"), edge("a", "b", static=True), edge("a", "c")]
+        found = tf_audit.find_static_conflicts(tree)
+        self.assertEqual([f.frame for f in found], ["b"])
+
+    def test_ignore(self):
+        tree = [edge("base_link", "wheel_l", stamp=1.0),
+                edge("tool0", "gripper", static=True)]
+        self.assertEqual(len(tf_audit.audit(tree, 10.0)), 2)
+        self.assertEqual(tf_audit.audit(
+            tree, 10.0, ignore=["wheel_*", "tool0", "gripper"]), [])
+
     def test_missing_base(self):
         found = tf_audit.find_base_problems([edge("a", "b")], "base_link")
         self.assertIn("missing", found[0].message)
@@ -92,6 +104,31 @@ class CommandTest(unittest.TestCase):
             path = os.path.join(folder, "copy.json")
             tf_audit.save_dump(path, transforms, end)
             self.assertEqual(tf_audit.load_dump(path), (transforms, end))
+
+    def test_echo_input(self):
+        def message(parent, child, sec):
+            return ("transforms:\n- header:\n    stamp:\n"
+                    f"      sec: {sec}\n      nanosec: 500000000\n"
+                    f"    frame_id: {parent}\n  child_frame_id: {child}\n"
+                    "---\n")
+        with tempfile.TemporaryDirectory() as folder:
+            moving = os.path.join(folder, "tf.txt")
+            fixed = os.path.join(folder, "static.txt")
+            with open(moving, "w") as handle:
+                handle.write(message("odom", "base_link", 10)
+                             + message("base_link", "imu", 10)
+                             + message("odom", "base_link", 15)
+                             + "transforms:\n- header:\n")   # cut off
+            with open(fixed, "w") as handle:
+                handle.write(message("base_link", "laser", 0))
+            transforms, end = tf_audit.load_echo(moving, fixed)
+            self.assertEqual((len(transforms), end), (4, 15.5))
+            code, out, _ = run("--echo", moving, "--echo-static", fixed)
+            self.assertEqual(code, 1)
+            self.assertIn("'base_link' -> 'imu' is 5.00 s old", out)
+            with open(moving, "w") as handle:
+                handle.write("data: 1\n---\n")
+            self.assertEqual(run("--echo", moving)[0], 2)
 
     def test_bad_input(self):
         with tempfile.TemporaryDirectory() as folder:

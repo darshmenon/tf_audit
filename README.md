@@ -6,6 +6,7 @@ Finds problems in a ROS 2 TF tree, from a running system or from a saved dump.
 |---|---|
 | `stale` | a `/tf` edge's newest stamp is older than `--max-age` (default 1 s) at the end of the capture |
 | `duplicate_parent` | a frame is given more than one parent |
+| `static_conflict` | a frame is published on both `/tf` and `/tf_static` |
 | `loop` | frames are ancestors of each other |
 | `time_jump` | a stamp goes backwards, or advances more than `--max-jump` seconds beyond the time that passed between messages |
 | `future_stamp` | a stamp is more than `--max-future` seconds (default 1 s) ahead of the clock when it arrives, which usually means unsynchronised machines |
@@ -44,6 +45,20 @@ Add `--use-sim-time` when the system runs on `/clock`, and `--tf-topic` or `--st
 Exit status is 0 when nothing is found, 1 when there are problems, and 2 when there is no usable input.
 
 A live capture only sees what is published while it listens. Set `--duration` longer than `--max-age`, or a publisher that stopped before the capture began will not be noticed.
+
+Use `--ignore PATTERN` (repeatable, `*` and `?` allowed) for frames that are expected to be stale or unconnected, such as `--ignore 'wheel_*'`. Duplicate parents, static conflicts and loops are still reported.
+
+## From `ros2 topic echo`
+
+If you only have echoed messages, audit those. This needs PyYAML:
+
+```bash
+PYTHONUNBUFFERED=1 timeout -s INT 5 ros2 topic echo --full-length /tf > tf.txt
+PYTHONUNBUFFERED=1 timeout -s INT 5 ros2 topic echo --full-length --qos-durability transient_local /tf_static > tf_static.txt
+python3 tf_audit.py --echo tf.txt --echo-static tf_static.txt
+```
+
+Echo output carries no arrival times, so forward time jumps and future stamps cannot be detected, and `stale` is measured against the newest stamp in the file.
 
 ## Dump format
 
