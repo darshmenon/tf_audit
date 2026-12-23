@@ -1,0 +1,304 @@
+#!/usr/bin/env python3
+"""Audit a ROS 2 TF tree from live topics or a saved dump."""
+
+import argparse
+import json
+import math
+import sys
+from dataclasses import asdict, dataclass
+
+
+@dataclass(frozen=True)
+class Transform:
+    parent: str
+    child: str
+    stamp: float      # header stamp, seconds
+    received: float   # node clock time on arrival, seconds
+    static: bool = False
+
+
+@dataclass(frozen=True)
+class Finding:
+    check: str
+    frame: str
+    message: str
+
+
+def find_duplicate_parents(transforms):
+    parents = {}
+    for t in transforms:
+        parents.setdefault(t.child, set()).add(t.parent)
+    return [
+        Finding("duplicate_parent", child,
+                f"'{child}' has {len(found)} parents: {', '.join(sorted(found))}")
+        for child, found in sorted(parents.items()) if len(found) > 1
+    ]
+
+
+def find_loops(transforms):
+    """Report each group of frames that are ancestors of one another."""
+    children = {}
+    for t in transforms:
+        children.setdefault(t.parent, set()).add(t.child)
+
+    def descendants(frame):
+        seen, todo = set(), [frame]
+        while todo:
+            for child in children.get(todo.pop(), ()):
+                if child not in seen:
+                    seen.add(child)
+                    todo.append(child)
+        return seen
+
+    below = {frame: descendants(frame) for frame in children}
+    findings, reported = [], set()
+    for frame in sorted(below):
+        if frame in reported or frame not in below[frame]:
+            continue
+        group = sorted(f for f in below[frame] if frame in below.get(f, ()))
+        reported.update(group)
+        findings.append(Finding("loop", group[0],
+                                f"loop through: {', '.join(group)}"))
+    return findings
+
+
+def find_stale(transforms, end_time, max_age):
+    newest = {}
+    for t in transforms:
+        if not t.static:
+            edge = (t.parent, t.child)
+            newest[edge] = max(t.stamp, newest.get(edge, t.stamp))
+    return [
+        Finding("stale", child,
+                f"'{parent}' -> '{child}' is {end_time - stamp:.2f} s old "
+                f"(limit {max_age:g} s)")
+        for (parent, child), stamp in sorted(newest.items())
+        if end_time - stamp > max_age
+    ]
+
+
+def find_time_jumps(transforms, max_jump):
+    """Stamps that go backwards, or advance far more than the clock did."""
+    previous, back, ahead = {}, {}, {}
+    for t in transforms:
+        if t.static:
+            continue
+        edge = (t.parent, t.child)
+        if edge in previous:
+            last = previous[edge]
+            step = t.stamp - last.stamp
+            drift = step - (t.received - last.received)
+            if step < 0:
+                back.setdefault(edge, []).append(step)
+            elif drift > max_jump:
+                ahead.setdefault(edge, []).append(drift)
+        previous[edge] = t
+    findings = []
+    for parent, child in sorted(back.keys() | ahead.keys()):
+        parts = []
+        if (parent, child) in back:
+            sizes = back[parent, child]
+            parts.append(f"back {len(sizes)} time(s), worst {min(sizes):.3f} s")
+        if (parent, child) in ahead:
+            sizes = ahead[parent, child]
+            parts.append(
+                f"ahead {len(sizes)} time(s), worst +{max(sizes):.3f} s")
+        findings.append(Finding(
+            "time_jump", child,
+            f"'{parent}' -> '{child}' jumped {'; '.join(parts)}"))
+    return findings
+
+
+def connected_groups(transforms):
+    """Sets of frames that are linked to each other, ignoring direction."""
+    links = {}
+    for t in transforms:
+        links.setdefault(t.parent, set()).add(t.child)
+        links.setdefault(t.child, set()).add(t.parent)
+    groups, seen = [], set()
+    for start in sorted(links):
+        if start in seen:
+            continue
+        group, todo = {start}, [start]
+        while todo:
+            for other in links[todo.pop()]:
+                if other not in group:
+                    group.add(other)
+                    todo.append(other)
+        seen |= group
+        groups.append(group)
+    return groups
+
+
+def find_base_problems(transforms, base, root=None):
+    groups = connected_groups(transforms)
+    home = next((g for g in groups if base in g), None)
+    if home is None:
+        return [Finding("base_frame", base, f"base frame '{base}' is missing")]
+    findings = []
+    for group in groups:
+        if group is not home:
+            findings.append(Finding(
+                "base_frame", min(group),
+                f"not connected to '{base}': {', '.join(sorted(group))}"))
+    if root is not None:
+        has_parent = {t.child for t in transforms}
+        roots = sorted(home - has_parent)
+        if roots != [root]:
+            actual = ", ".join(roots) if roots else "none (loop)"
+            findings.append(Finding(
+                "base_frame", base,
+                f"root above '{base}' is {actual}, expected '{root}'"))
+    return findings
+
+
+def audit(transforms, end_time, base="base_link", root=None,
+          max_age=1.0, max_jump=1.0):
+    return (find_duplicate_parents(transforms)
+            + find_loops(transforms)
+            + find_stale(transforms, end_time, max_age)
+            + find_time_jumps(transforms, max_jump)
+            + find_base_problems(transforms, base, root))
+
+
+def load_dump(path):
+    """Return (transforms, end_time). Raises ValueError on a bad dump."""
+    with open(path, encoding="utf-8") as handle:
+        data = json.load(handle)
+    try:
+        transforms = [
+            Transform(str(r["parent"]).lstrip("/"), str(r["child"]).lstrip("/"),
+                      float(r["stamp"]), float(r["received"]),
+                      bool(r.get("static", False)))
+            for r in data["transforms"]
+        ]
+        end_time = data.get("end_time")
+        if end_time is None:
+            end_time = max((t.received for t in transforms), default=0.0)
+        return transforms, float(end_time)
+    except (KeyError, TypeError, AttributeError) as error:
+        raise ValueError(f"not a tf_audit dump: {error!r}") from error
+
+
+def save_dump(path, transforms, end_time):
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump({"end_time": end_time,
+                   "transforms": [asdict(t) for t in transforms]},
+                  handle, indent=1)
+        handle.write("\n")
+
+
+def record_live(duration, use_sim_time=False, tf_topic="/tf",
+                static_topic="/tf_static"):
+    """Listen for `duration` wall seconds. Needs a sourced ROS 2 setup."""
+    import time
+
+    import rclpy
+    from rclpy.parameter import Parameter
+    from rclpy.qos import (DurabilityPolicy, QoSProfile, ReliabilityPolicy)
+    from tf2_msgs.msg import TFMessage
+
+    rclpy.init()
+    node = rclpy.create_node(
+        "tf_audit",
+        parameter_overrides=[Parameter("use_sim_time", value=use_sim_time)])
+    transforms = []
+
+    def now():
+        return node.get_clock().now().nanoseconds * 1e-9
+
+    def collect(static):
+        def callback(message):
+            received = now()
+            for item in message.transforms:
+                stamp = item.header.stamp
+                transforms.append(Transform(
+                    item.header.frame_id.lstrip("/"),
+                    item.child_frame_id.lstrip("/"),
+                    stamp.sec + stamp.nanosec * 1e-9, received, static))
+        return callback
+
+    node.create_subscription(
+        TFMessage, tf_topic, collect(False),
+        QoSProfile(depth=100, reliability=ReliabilityPolicy.BEST_EFFORT))
+    node.create_subscription(
+        TFMessage, static_topic, collect(True),
+        QoSProfile(depth=100, reliability=ReliabilityPolicy.RELIABLE,
+                   durability=DurabilityPolicy.TRANSIENT_LOCAL))
+    try:
+        deadline = time.monotonic() + duration
+        while rclpy.ok() and time.monotonic() < deadline:
+            rclpy.spin_once(node, timeout_sec=0.1)
+        return transforms, now()
+    finally:
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
+def positive(text):
+    value = float(text)
+    if not (math.isfinite(value) and value > 0):
+        raise argparse.ArgumentTypeError("must be a positive number")
+    return value
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--dump", help="audit a saved dump")
+    source.add_argument("--live", action="store_true",
+                        help="listen to /tf and /tf_static")
+    parser.add_argument("--base", default="base_link",
+                        help="frame that must exist and connect to all others")
+    parser.add_argument("--root", help="frame expected at the top of the tree")
+    parser.add_argument("--max-age", type=positive, default=1.0,
+                        help="stale limit in seconds (default 1)")
+    parser.add_argument("--max-jump", type=positive, default=1.0,
+                        help="forward time jump limit in seconds (default 1)")
+    parser.add_argument("--duration", type=positive, default=5.0,
+                        help="live listening time in seconds (default 5)")
+    parser.add_argument("--save", help="live: also write what was heard")
+    parser.add_argument("--use-sim-time", action="store_true")
+    parser.add_argument("--tf-topic", default="/tf")
+    parser.add_argument("--static-topic", default="/tf_static")
+    parser.add_argument("--json", action="store_true", help="JSON report")
+    args = parser.parse_args(argv)
+    if args.save and not args.live:
+        parser.error("--save needs --live")
+
+    try:
+        if args.live:
+            transforms, end_time = record_live(
+                args.duration, args.use_sim_time,
+                args.tf_topic, args.static_topic)
+            if args.save:
+                save_dump(args.save, transforms, end_time)
+        else:
+            transforms, end_time = load_dump(args.dump)
+    except ImportError as error:
+        print(f"error: --live needs a sourced ROS 2 setup ({error})",
+              file=sys.stderr)
+        return 2
+    except (OSError, ValueError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
+    if not transforms:
+        print("error: no transforms received", file=sys.stderr)
+        return 2
+
+    findings = audit(transforms, end_time, args.base, args.root,
+                     args.max_age, args.max_jump)
+    frames = {f for t in transforms for f in (t.parent, t.child)}
+    if args.json:
+        print(json.dumps({"frames": len(frames),
+                          "findings": [asdict(f) for f in findings]}, indent=2))
+    else:
+        for finding in findings:
+            print(f"{finding.check:<17} {finding.message}")
+        print(f"{len(frames)} frames, {len(transforms)} transforms, "
+              f"{len(findings)} problem(s)")
+    return 1 if findings else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
