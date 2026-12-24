@@ -25,6 +25,27 @@ class Finding:
     message: str
 
 
+# why each check matters and what to do about it; printed once per check and added to --json
+EXPLAIN = {
+    "duplicate_parent": ("a frame with two parents is not a tree; tf2 jumps between them and the robot pose flickers",
+                         "find the two nodes publishing it (`ros2 topic echo /tf`) and stop one, or rename a frame"),
+    "static_conflict": ("a frame on both /tf and /tf_static gets two different poses, so lookups are unpredictable",
+                        "publish each transform from one place only, static or dynamic"),
+    "loop": ("tf2 cannot look up a transform through a loop, so everything using these frames fails",
+             "remove or reverse one of the listed edges"),
+    "stale": ("a transform that stopped updating makes tf2 extrapolate or fail, and nodes report 'transform not available'",
+              "check that the publisher is running (a crashed driver or localisation node is the usual cause)"),
+    "time_jump": ("stamps that go backwards or leap forward make tf2 clear its buffer and drop lookups",
+                  "check for a restarting node, mixed sim and wall clocks, or machines with unsynchronised clocks"),
+    "future_stamp": ("a stamp ahead of the clock makes receivers wait or reject the transform",
+                     "synchronise clocks (chrony), or raise --max-future if a node post-dates on purpose"),
+    "low_rate": ("a slow transform makes anything that needs a fresh pose lag or time out",
+                 "raise the publisher rate or check CPU load and network"),
+    "base_frame": ("frames not connected to the base frame cannot be transformed into it, so sensors there are unusable",
+                   "publish the missing link (a static_transform_publisher or the robot_state_publisher), or pass --base/--ignore"),
+}
+
+
 def find_duplicate_parents(transforms):
     parents = {}
     for t in transforms:
@@ -135,6 +156,50 @@ def find_future(transforms, max_future):
     ]
 
 
+def find_low_rate(transforms, min_rate):
+    """/tf edges published slower than min_rate Hz, from the arrival times of their messages (static edges skipped)."""
+    times = {}
+    for t in transforms:
+        if not t.static:
+            times.setdefault((t.parent, t.child), []).append(t.received)
+    out = []
+    for (parent, child), got in sorted(times.items()):
+        span = max(got) - min(got)
+        if len(got) >= 2 and span > 0:
+            rate = (len(got) - 1) / span
+            if rate < min_rate:
+                out.append(Finding("low_rate", child, f"'{parent}' -> '{child}' publishes at {rate:.1f} Hz (limit {min_rate:g} Hz)"))
+    return out
+
+
+def format_tree(transforms, marks=()):
+    """Frame hierarchy as indented text. `(static)` marks a /tf_static edge; frames in `marks` get a '!'."""
+    parents, static, kids = {}, {}, {}
+    for t in transforms:
+        parents.setdefault(t.child, t.parent)
+        static[t.child] = static.get(t.child, True) and t.static
+        kids.setdefault(t.parent, set()).add(t.child)
+    frames = {f for t in transforms for f in (t.parent, t.child)}
+    roots = sorted(f for f in frames if f not in parents)
+    lines, seen = [], set()
+
+    def walk(frame, depth):
+        if frame in seen:
+            lines.append("  " * depth + f"{frame} (loop)")
+            return
+        seen.add(frame)
+        tag = (" (static)" if static.get(frame) else "") + (" !" if frame in marks else "")
+        lines.append("  " * depth + frame + tag)
+        for child in sorted(kids.get(frame, ())):
+            walk(child, depth + 1)
+
+    for root in roots:
+        walk(root, 0)
+    for frame in sorted(frames - seen):          # only reachable through a loop
+        walk(frame, 0)
+    return "\n".join(lines)
+
+
 def connected_groups(transforms):
     """Sets of frames that are linked to each other, ignoring direction."""
     links = {}
@@ -198,7 +263,13 @@ def audit(transforms, end_time, base="base_link", root=None,
 def load_dump(path):
     """Return (transforms, end_time). Raises ValueError on a bad dump."""
     with open(path, encoding="utf-8") as handle:
-        data = json.load(handle)
+        try:
+            data = json.load(handle)
+        except ValueError as error:
+            raise ValueError(
+                f"{path} is not a JSON dump ({error}). Make one with "
+                "`tf_audit.py --live --save tf_dump.json`, or try samples/broken.json; "
+                "for `ros2 topic echo` text use --echo instead") from error
     try:
         transforms = [
             Transform(str(r["parent"]).lstrip("/"), str(r["child"]).lstrip("/"),
@@ -211,7 +282,9 @@ def load_dump(path):
             end_time = max((t.received for t in transforms), default=0.0)
         return transforms, float(end_time)
     except (KeyError, TypeError, AttributeError) as error:
-        raise ValueError(f"not a tf_audit dump: {error!r}") from error
+        raise ValueError(
+            f"{path} is JSON but not a tf_audit dump (missing {error}). It needs "
+            '{"transforms": [{"parent", "child", "stamp", "received"}]}; see "Dump format" in the README') from error
 
 
 def load_echo(path, static_path=None):
@@ -322,7 +395,14 @@ def positive(text):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="examples:\n"
+               "  tf_audit.py --dump samples/broken.json      try it, no ROS needed\n"
+               "  tf_audit.py --live --duration 5             audit a running robot\n"
+               "  tf_audit.py --dump d.json --json            machine-readable, for CI\n"
+               "exit status: 0 no problems, 1 problems found, 2 no usable input",
+        formatter_class=argparse.RawDescriptionHelpFormatter)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--dump", help="audit a saved dump")
     source.add_argument("--live", action="store_true",
@@ -349,6 +429,9 @@ def main(argv=None):
     parser.add_argument("--use-sim-time", action="store_true")
     parser.add_argument("--tf-topic", default="/tf")
     parser.add_argument("--static-topic", default="/tf_static")
+    parser.add_argument("--min-rate", type=positive, default=None,
+                        help="also report /tf edges publishing slower than this many Hz (off by default)")
+    parser.add_argument("--tree", action="store_true", help="print the frame tree first")
     parser.add_argument("--json", action="store_true", help="JSON report")
     args = parser.parse_args(argv)
     if args.save and not args.live:
@@ -368,25 +451,55 @@ def main(argv=None):
         else:
             transforms, end_time = load_dump(args.dump)
     except ImportError as error:
-        need = "a sourced ROS 2 setup" if args.live else "PyYAML"
-        print(f"error: this input needs {need} ({error})", file=sys.stderr)
+        if args.live:
+            print(f"error: --live needs ROS 2 ({error}). Run `source /opt/ros/<distro>/setup.bash` first, "
+                  "or audit a saved file with --dump (no ROS needed)", file=sys.stderr)
+        else:
+            print(f"error: --echo needs PyYAML ({error}). Run `pip install pyyaml`, "
+                  "or use --dump (no extra packages)", file=sys.stderr)
+        return 2
+    except FileNotFoundError as error:
+        print(f"error: cannot open {error.filename}: no such file. Check the path, "
+              "or try samples/broken.json from the repo", file=sys.stderr)
         return 2
     except (OSError, ValueError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
     if not transforms:
-        print("error: no transforms received", file=sys.stderr)
+        if args.live:
+            print("error: no transforms received. Is a robot or simulator publishing "
+                  f"{args.tf_topic}? Check `ros2 topic list`, that ROS_DOMAIN_ID matches, "
+                  "use --use-sim-time for a simulator, --tf-topic for a namespace, "
+                  "or audit a saved file with --dump", file=sys.stderr)
+        else:
+            print("error: the input holds no transforms (empty file?). Record one with "
+                  "`tf_audit.py --live --save tf_dump.json`", file=sys.stderr)
         return 2
 
     findings = audit(transforms, end_time, args.base, args.root,
                      args.max_age, args.max_jump, args.max_future, args.ignore)
+    if args.min_rate:
+        findings += find_low_rate(transforms, args.min_rate)
     frames = {f for t in transforms for f in (t.parent, t.child)}
+    if args.tree and not args.json:
+        print(format_tree(transforms))
+        print()
     if args.json:
-        print(json.dumps({"frames": len(frames),
-                          "findings": [asdict(f) for f in findings]}, indent=2))
+        rows = []
+        for f in findings:
+            row = asdict(f)
+            row["why"], row["fix"] = EXPLAIN.get(f.check, ("", ""))
+            rows.append(row)
+        print(json.dumps({"frames": len(frames), "findings": rows}, indent=2))
     else:
+        explained = set()
         for finding in findings:
             print(f"{finding.check:<17} {finding.message}")
+            if finding.check not in explained and finding.check in EXPLAIN:
+                explained.add(finding.check)
+                why, fix = EXPLAIN[finding.check]
+                print(f"{'':<17}   why: {why}")
+                print(f"{'':<17}   fix: {fix}")
         print(f"{len(frames)} frames, {len(transforms)} transforms, "
               f"{len(findings)} problem(s)")
     return 1 if findings else 0

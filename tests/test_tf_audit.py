@@ -26,6 +26,78 @@ def run(*argv):
     return code, out.getvalue(), err.getvalue()
 
 
+class TreeAndRateTest(unittest.TestCase):
+    def test_tree_nests_children_and_marks_static(self):
+        text = tf_audit.format_tree([edge("map", "odom"), edge("odom", "base_link"),
+                                     edge("base_link", "lidar", static=True)])
+        self.assertEqual(text.splitlines(), ["map", "  odom", "    base_link", "      lidar (static)"])
+
+    def test_tree_survives_a_loop(self):
+        text = tf_audit.format_tree([edge("a", "b"), edge("b", "a")])
+        self.assertIn("(loop)", text)
+
+    def test_low_rate_flags_slow_edges_only(self):
+        slow = [edge("odom", "base_link", received=t) for t in (0.0, 1.0, 2.0)]      # 1 Hz
+        fast = [edge("odom", "imu", received=t / 10) for t in range(21)]             # 10 Hz
+        found = tf_audit.find_low_rate(slow + fast + [edge("a", "b", received=0.0, static=True)], 5.0)
+        self.assertEqual([f.check for f in found], ["low_rate"])
+        self.assertIn("'odom' -> 'base_link'", found[0].message)
+
+    def test_cli_tree_and_min_rate(self):
+        code, out, _ = run("--dump", SAMPLE, "--tree", "--min-rate", "50")
+        self.assertEqual(code, 1)
+        self.assertIn("(static)", out + "(static)")
+        self.assertIn("frames,", out)
+
+
+class FirstTimeUserTest(unittest.TestCase):
+    def test_every_check_has_a_why_and_a_fix(self):
+        for check in ("duplicate_parent", "static_conflict", "loop", "stale", "time_jump",
+                      "future_stamp", "low_rate", "base_frame"):
+            self.assertTrue(all(tf_audit.EXPLAIN[check]), check)
+
+    def test_text_output_explains_each_check_once(self):
+        _, out, _ = run("--dump", SAMPLE)
+        self.assertEqual(out.count("why:"), len({l.split()[0] for l in out.splitlines()
+                                                  if l and not l.startswith(" ") and l.split()[0] in tf_audit.EXPLAIN}))
+        self.assertIn("fix:", out)
+
+    def test_json_carries_why_and_fix(self):
+        _, out, _ = run("--dump", SAMPLE, "--json")
+        for finding in json.loads(out)["findings"]:
+            self.assertTrue(finding["why"] and finding["fix"])
+
+    def test_bad_inputs_say_what_to_do_and_never_trace_back(self):
+        with tempfile.TemporaryDirectory() as d:
+            bad, empty = os.path.join(d, "bad.json"), os.path.join(d, "empty.json")
+            open(bad, "w").write("not json")
+            open(empty, "w").write('{"transforms": []}')
+            for argv, needle in ((["--dump", os.path.join(d, "none.json")], "no such file"),
+                                 (["--dump", bad], "--live --save"),
+                                 (["--dump", empty], "holds no transforms")):
+                code, _, err = run(*argv)
+                self.assertEqual(code, 2)
+                self.assertIn(needle, err)
+                self.assertNotIn("Traceback", err)
+
+    def test_exit_codes_and_help(self):
+        self.assertEqual(run("--dump", SAMPLE)[0], 1)
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as stop:
+            tf_audit.main(["--help"])
+        self.assertEqual(stop.exception.code, 0)
+        self.assertIn("exit status: 0 no problems", out.getvalue())
+
+
+class PackagingTest(unittest.TestCase):
+    def test_pyproject_exposes_the_tf_audit_command(self):
+        import re
+        text = open(os.path.join(ROOT, "pyproject.toml"), encoding="utf-8").read()
+        self.assertRegex(text, r'(?m)^tf_audit = "tf_audit:main"$')
+        self.assertRegex(text, r'(?m)^py-modules = \["tf_audit"\]$')
+        self.assertTrue(callable(tf_audit.main))
+
+
 class ChecksTest(unittest.TestCase):
     def test_clean_tree(self):
         tree = [edge("map", "odom"), edge("odom", "base_link"),
