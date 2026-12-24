@@ -89,6 +89,106 @@ class FirstTimeUserTest(unittest.TestCase):
         self.assertIn("exit status: 0 no problems", out.getvalue())
 
 
+GV = '''digraph G {
+"odom" -> "base_link"[label=" Broadcaster: a\\nAverage rate: 30.0\\nBuffer length: 4.7\\nMost recent transform: 145.0\\nOldest transform: 140.3\\n"];
+"map" -> "odom"[label=" Broadcaster: a\\nAverage rate: 8.0\\nBuffer length: 4.0\\nMost recent transform: 146.0\\nOldest transform: 142.0\\n"];
+"base_link" -> "lidar"[label=" Broadcaster: a\\nAverage rate: 10000.0\\nBuffer length: 0.0\\nMost recent transform: 0.0\\nOldest transform: 0.0\\n"];
+"odom" -> "imu"[label=" Broadcaster: a\\nAverage rate: 5.0\\nBuffer length: 4.0\\nMost recent transform: 140.0\\nOldest transform: 136.0\\n"];
+}'''
+
+
+class FramesGvTest(unittest.TestCase):
+    def test_gv_is_read_and_staleness_found(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "frames.gv")
+            open(path, "w").write(GV)
+            transforms, end = tf_audit.load_frames_gv(path)
+            self.assertEqual(len(transforms), 4)
+            self.assertEqual(end, 146.0)
+            self.assertTrue([t for t in transforms if t.child == "lidar"][0].static)
+            code, out, _ = run("--frames-gv", path)
+        self.assertEqual(code, 1)
+        self.assertIn("'odom' -> 'imu' is 6.00 s old", out)
+
+    def test_non_gv_file_says_how_to_make_one(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "x.gv")
+            open(path, "w").write("hello")
+            code, _, err = run("--frames-gv", path)
+        self.assertEqual(code, 2)
+        self.assertIn("view_frames", err)
+
+
+class HtmlReportTest(unittest.TestCase):
+    def test_findings_carry_numbers_for_charts(self):
+        found = {f.check: f for f in tf_audit.audit(*tf_audit.load_dump(SAMPLE))}
+        self.assertAlmostEqual(found["stale"].value, 2.5)
+        self.assertEqual(found["stale"].limit, 1.0)
+        self.assertAlmostEqual(found["time_jump"].value, 2.0)
+        lost = {name for f in tf_audit.audit(*tf_audit.load_dump(SAMPLE)) if f.check == "base_frame" for name in f.frames}
+        self.assertEqual(lost, {"gripper", "tool0", "sensor_a", "sensor_b"})
+        code, out, _ = run("--dump", SAMPLE, "--json")
+        self.assertTrue(any(f["value"] == 2.5 for f in json.loads(out)["findings"]))
+
+    def test_edge_table_has_rate_and_age(self):
+        rows = tf_audit.edge_table([edge("a", "b", stamp=0.0, received=0.0), edge("a", "b", stamp=0.5, received=0.5),
+                                    edge("a", "c", static=True)], 1.0)
+        b = [r for r in rows if r["child"] == "b"][0]
+        self.assertAlmostEqual(b["rate"], 2.0)
+        self.assertAlmostEqual(b["age"], 0.5)
+        self.assertIsNone([r for r in rows if r["child"] == "c"][0]["age"])
+
+    def test_page_is_self_contained_and_marks_status_with_text(self):
+        transforms, end = tf_audit.load_dump(SAMPLE)
+        page = tf_audit.html_report(transforms, end, tf_audit.audit(transforms, end), min_rate=5.0)
+        for needle in ("FAIL", "✕", "Frame tree", "Why:", "Fix:", "Table of every check", "prefers-color-scheme: dark".replace(": ", ":")):
+            self.assertIn(needle, page)
+        self.assertNotIn("http://", page.replace("http://127", ""))
+        self.assertNotIn("<script", page)
+        clean = tf_audit.html_report([edge("map", "base_link")], 10.0, [])
+        self.assertIn("PASS", clean)
+        self.assertIn("– not run", clean)          # low_rate is off without --min-rate
+
+    def test_cli_writes_the_page(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "r.html")
+            code, _, err = run("--dump", SAMPLE, "--html", path)
+            self.assertEqual(code, 1)
+            self.assertIn("wrote", err)
+            with open(path, encoding="utf-8") as handle:
+                self.assertTrue(handle.read().startswith("<!doctype html>"))
+
+    def test_serve_is_local_and_confined(self):
+        import threading
+        import urllib.request
+        with tempfile.TemporaryDirectory() as d:
+            with open(SAMPLE) as src, open(os.path.join(d, "a.json"), "w") as dst:
+                dst.write(src.read())
+            server, root = tf_audit.make_server(d, 0)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            base = f"http://127.0.0.1:{server.server_address[1]}"
+            try:
+                self.assertEqual(server.server_address[0], "127.0.0.1")
+                self.assertIn("tf_audit", urllib.request.urlopen(base + "/").read().decode())
+                listing = json.loads(urllib.request.urlopen(base + "/api/ls?path=").read())
+                self.assertEqual([e["name"] for e in listing["entries"]], ["a.json"])
+                outside = json.loads(urllib.request.urlopen(base + "/api/ls?path=..").read())
+                self.assertIn("outside", outside["error"])
+                req = urllib.request.Request(base + "/api/audit", json.dumps({"path": "a.json"}).encode(),
+                                             {"Content-Type": "application/json"})
+                self.assertIn("Frame tree", json.loads(urllib.request.urlopen(req).read())["html"])
+                bad = urllib.request.Request(base + "/api/audit", json.dumps({"path": "../etc/passwd"}).encode(),
+                                             {"Content-Type": "application/json"})
+                self.assertIn("outside", json.loads(urllib.request.urlopen(bad).read())["error"])
+                spoof = urllib.request.Request(base + "/", headers={"Host": "evil.example"})
+                with self.assertRaises(urllib.error.HTTPError) as caught:
+                    urllib.request.urlopen(spoof)
+                self.assertEqual(caught.exception.code, 403)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+
 class PackagingTest(unittest.TestCase):
     def test_pyproject_exposes_the_tf_audit_command(self):
         import re

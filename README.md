@@ -72,6 +72,8 @@ tool0
 ...
 ```
 
+`--html report.html` also writes one self-contained page (light and dark, no scripts): the frame tree with problem frames marked, edge age against `--max-age`, publish rate against `--min-rate`, each finding with why and fix, and a table of every check. Status is always a mark and a word, never colour alone. `tf_audit --serve` opens a page on this computer only (127.0.0.1, confined to the folder you start it in) where you click a `.json` dump or `.gv` file to audit it.
+
 On a running system, with your ROS 2 setup sourced:
 
 ```bash
